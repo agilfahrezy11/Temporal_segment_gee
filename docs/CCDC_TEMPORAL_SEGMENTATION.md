@@ -133,14 +133,16 @@ To stay within GEE compute limits across national extents, exports are partition
 While external libraries such as `gee-ccdc-tools` (`users/parevalo_bu/gee-ccdc-tools:ccdcUtilities/api`) provide general CCDC utilities, our post-CCDC core implements four specific methodological safeguards tailored for multi-epoch classification in cloud-prone tropics.
 
 ### 5.1. Nearest-Segment Lookup with Gap Tolerance (`nearestSegment`)
-Standard CCDC evaluation fails (returns masked/nodata pixels) whenever the target fractional date $t$ falls inside a fitting gap between two segments ($t_{\text{end}, s} < t < t_{\text{start}, s+1}$) or slightly outside the first/last fitted segment due to persistent cloud cover at the archive boundaries.
+Standard CCDC evaluation (e.g., `behavior: 'normal'` in `gee-ccdc-tools`) masks pixels whenever the target date $t$ falls inside a fitting gap between two segments ($t_{\text{end}, s} < t < t_{\text{start}, s+1}$) or slightly outside the first/last fitted segment due to persistent cloud cover at the archive boundaries. One-sided fallbacks (`behavior: 'before'` in `gee-ccdc-tools`) fail prior to the first segment and extrapolate linear slopes without bound.
 
-Instead of dropping those pixels, `nearestSegment(ccdc, t)` computes the temporal distance $d(t, s)$ from $t$ to every segment $s$:
+Instead, `nearestSegment(ccdc, t, dateFormat)`:
+1. Masks out zero-segment pixels (`tStart.arrayLength(0) > 0`) to prevent empty-array out-of-bounds errors in `arrayArgmax` / `arrayGet` over permanent water or cloud buffers.
+2. Computes the bidirectional temporal distance $d(t, s)$ from $t$ to every segment $s$:
 
 $$d(t, s) = \max\Big(0,\; t_{\text{start}, s} - t,\; t - t_{\text{end}, s}\Big)$$
 
 - If $t \in [t_{\text{start}, s}, t_{\text{end}, s}]$, the distance is $d(t, s) = 0$.
-- If $t$ lies outside all segments, `nearestSegment` selects the segment index $s^* = \arg\min_s d(t, s)$ and records the temporal gap $\text{gap\_years} = d(t, s^*)$.
+- If $t$ lies outside all segments, `nearestSegment` selects the segment index $s^* = \arg\min_s d(t, s)$ and converts the temporal gap into years (`gap_years`, supporting `dateFormat` `0` Julian days, `1` fractional years, and `2` Unix milliseconds).
 - Any pixel with $\text{gap\_years} \le \tau_{\text{gap}}$ (default $\tau_{\text{gap}} = 1.0\text{ year}$) is reconstructed from segment $s^*$; pixels exceeding $\tau_{\text{gap}}$ are masked as unreliable.
 
 ### 5.2. Linear Trend Clamping ($t_c$)
@@ -149,7 +151,7 @@ When reconstructing a pixel from a nearby segment ($d(t, s^*) > 0$), evaluating 
 To prevent linear trend overshoot while preserving exact seasonal phenology, the evaluation separates the time variable into two components:
 1. **Clamped Trend Time ($t_c$)** — restricted strictly to the active segment bounds:
    $$t_c = \min\Big(\max\big(t,\; t_{\text{start}, s^*}\big),\; t_{\text{end}, s^*}\Big)$$
-2. **Unclamped Harmonic Time ($t$)** — evaluated at the requested seasonal phase ($T_{\text{wet}} = 0.16$ or $T_{\text{dry}} = 0.65$):
+2. **Unclamped Harmonic Time ($t$)** — evaluated at the requested seasonal phase ($T_{\text{wet}} = 0.16$ or $T_{\text{dry}} = 0.65$) using the `dateFormat`-matched angular frequency $\omega$ ($2\pi$ for fractional years, $2\pi / 365.25$ for Julian days, $2\pi / \text{ms\_per\_year}$ for Unix ms):
    $$\hat{\rho}_{i}(t) = \frac{1}{\text{coefScale}} \left( a_{0,i} + c_{1,i} t_c + \sum_{k=1}^{3} \left[ a_{k,i} \cos(k\omega t) + b_{k,i} \sin(k\omega t) \right] \right)$$
 
 ### 5.3. Unified Physical Plausibility Bounds & Isolated Hole Filling
@@ -161,7 +163,8 @@ Even within active segments, noisy harmonic fits in steep terrain shadows or coa
    - **All-Band Validity**: A pixel is marked valid (`synth_valid = 1`) only if $\text{gap\_years} \le \tau_{\text{gap}}$ **and** every reconstructed band satisfies $-0.05 < \hat{\rho}_i(t) < 1.0$. Masking all bands together guarantees that spectral indices computed downstream never mix valid and invalid bands at the same pixel.
 
 2. **Conditional $3\times 3$ Focal Median Repair (`fillIsolated`)**:
-   - Isolated single-pixel or two-pixel dropouts masked by the plausibility check are filled using a $3\times 3$ focal median (`ee.Kernel.square(1)`), **only where at least 5 of the 8 surrounding neighbors are valid** (`minNeighbors = 5`). Larger contiguous gaps remain masked rather than hallucinated.
+   - Isolated single-pixel or two-pixel dropouts masked by the plausibility check are filled using a $3\times 3$ focal median, **only where at least 5 of the 8 surrounding neighbors are valid** (`minNeighbors = 5`).
+   - Uses an **unnormalized** $3\times 3$ square kernel (`ee.Kernel.square({ radius: 1, units: 'pixels', normalize: false })`) paired with `ee.Reducer.sum().unweighted()` so neighbor counts are evaluated in integer pixels $[0, 8]$ rather than normalized kernel weights $[0, 1]$. Larger contiguous gaps remain masked rather than hallucinated.
 
 ### 5.4. First-Harmonic Amplitude & Phase (`getHarmonics`)
 For the active/nearest segment $s^*$, the first-order annual harmonic coefficients $(a_{1,i}, b_{1,i})$ (scaled by $\text{coefScale}$) are transformed into polar phenological metrics:
@@ -177,32 +180,34 @@ $$\text{Amplitude}_i = \sqrt{a_{1,i}^2 + b_{1,i}^2}, \qquad \text{Phase}_i = \te
 
 When mapping historical epochs (e.g., 2005, 2015, 2020) using reference training samples collected in 2025, samples located on pixels that changed land cover between the historical target year and 2025 must be excluded.
 
-The stability filter evaluates three conditions over any interval $[t_{\text{start}}, t_{\text{end}}]$:
+The stability filter evaluates three conditions over any interval $[t_{\text{start}}, t_{\text{end}}]$ (automatically expanding integer end years such as `2025` to `2025.999`):
 
 1. **Zero Confirmed Breakpoints**:
    No segment break with `changeProb == 1` occurred inside the interval:
    $$\forall s,\quad \text{changeProb}_s = 1 \implies t_{\text{break}, s} \notin [t_{\text{start}}, t_{\text{end}}]$$
-2. **Continuous Single-Segment Coverage**:
-   Both the historical evaluation date ($t_{\text{start}} + 0.50$) and the baseline date ($\lfloor t_{\text{end}} \rfloor + 0.50$) fall within gap tolerance $\tau_{\text{gap}}$ **and** map to the exact same CCDC segment index:
-   $$\text{gap}(t_{\text{start}}) \le \tau_{\text{gap}} \;\land\; \text{gap}(t_{\text{end}}) \le \tau_{\text{gap}} \;\land\; s^*(t_{\text{start}}) = s^*(t_{\text{end}})$$
+2. **Continuous Seasonal Single-Segment Coverage**:
+   Both the earliest seasonal reconstruction date ($\lfloor t_{\text{start}} \rfloor + T_{\text{wet}}$, e.g., $2020.16$) and the latest seasonal reconstruction date ($\lfloor t_{\text{end}} \rfloor + T_{\text{dry}}$, e.g., $2025.65$) fall within gap tolerance $\tau_{\text{gap}}$ **and** map to the exact same CCDC segment index:
+   $$\text{gap}(t_{\text{wet, start}}) \le \tau_{\text{gap}} \;\land\; \text{gap}(t_{\text{dry, end}}) \le \tau_{\text{gap}} \;\land\; s^*(t_{\text{wet, start}}) = s^*(t_{\text{dry, end}})$$
+   Checking the full wet-to-dry seasonal span prevents boundary cases where a mid-year check ($+0.50$) maps to a post-disturbance segment while the wet-season synthetic stack ($+0.16$) snaps back to a pre-disturbance segment.
 3. **Gradual Linear Drift Constraint**:
-   Even without a discrete breakpoint, slow forest degradation, regrowth, or gradual encroachment can alter a pixel's class over 10–20 years. The cumulative reflectance drift in NIR and SWIR1 across $\Delta t = t_{\text{end}} - t_{\text{start}}$ must remain below $\Delta\rho_{\max} = 0.12$:
+   Even without a discrete breakpoint, slow forest degradation, regrowth, or gradual encroachment can alter a pixel's class over 10–20 years. The cumulative reflectance drift in NIR and SWIR1 across $\Delta t = \max(1.0,\; t_{\text{end}} - t_{\text{start}})$ must remain below $\Delta\rho_{\max} = 0.12$:
    $$\left|\frac{c_{1,\text{nir}}}{\text{coefScale}} \cdot \Delta t\right| \le 0.12 \quad \land \quad \left|\frac{c_{1,\text{swir1}}}{\text{coefScale}} \cdot \Delta t\right| \le 0.12$$
 
-For polygon training samples, `ee.Reducer.min()` is applied over `stable_{year}` so that a polygon is retained only if **every constituent pixel** inside the polygon remained stable throughout the period.
+For polygon training samples, `ee.Reducer.min()` is applied over `stable_{year}` so that a polygon is retained only if **every constituent pixel** inside the polygon remained stable throughout the period. `lastBreakDate(ccdcImage)` zero-pads `tBreak` (`arrayCat([0], 0)`, following `gee-ccdc-tools`) before reducing so zero-segment pixels safely evaluate to `0` rather than failing on empty arrays.
 
 ---
 
 ## 7. Asset Metadata & Backward Compatibility Profile
 
-To ensure the unified post-CCDC core works seamlessly across existing Timor-Leste CCDC assets, Google's global pre-computed CCDC archive, and newly generated runs for other regions, CCDC asset descriptors in [`src/config.js`](file:///c:/Users/AFahrezi/Documents/GitHub/Temporal_segment_gee/src/config.js) carry explicit metadata rather than relying on hardcoded sensor assumptions:
+To ensure the unified post-CCDC core works seamlessly across legacy Timor-Leste CCDC assets (`BLUE_coefs`), Google's global pre-computed CCDC archive (`GOOGLE/GLOBAL_CCDC/V1`), and newly generated runs (`blue_coefs`), `core.js` resolves `*_coefs` bands case-insensitively via RE2 regular expressions (`(?i)^<band>_coefs$`):
 
 | Asset Property | Options | Purpose |
 |---|---|---|
 | `tiles` | `Array<string>` | List of GEE Image asset IDs to mosaic (or a single `ee.ImageCollection` ID) |
-| `coefScale` | `10000` or `1` | Divisor applied to `*_coefs` (`10000` for custom runs; `1` for `GOOGLE/GLOBAL_CCDC/V1`) |
-| `coefCase` | `'lower'` or `'upper'` | Case used when selecting `*_coefs` in the stored CCDC asset (`'upper'` for legacy `BLUE_coefs`; `'lower'` for standard `blue_coefs`) |
-| `harmCase` | `'lower'` or `'upper'` | Output band prefix case for harmonic bands (`'upper'` emits `NIR_amp` to match legacy Landsat RFECV lists; `'lower'` emits `nir_amp`) |
+| `coefScale` | `10000` or `1` | Divisor applied to `*_coefs` (`10000` for custom `0–10000` runs; `1` for `GOOGLE/GLOBAL_CCDC/V1`) |
+| `coefCase` | `'auto'` (default), `'lower'`, `'upper'` | Resolved automatically via case-insensitive RE2 band matching (`(?i)^<band>_coefs$`) |
+| `outputCase` | `'lower'` or `'upper'` | Output band prefix case (`'upper'` emits `NIR_amp` to match legacy Landsat RFECV lists; `'lower'` emits `nir_amp`) |
+| `dateFormat` | `0`, `1` (default), or `2` | Time encoding (`0` Julian days, `1` fractional years, `2` Unix ms) |
 | `bounds` | `{ min: -0.05, max: 1.0 }` | Physical surface reflectance validity interval |
 
 ---
