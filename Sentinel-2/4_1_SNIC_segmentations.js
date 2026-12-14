@@ -68,8 +68,10 @@ var ccdc_mosaic = ee.ImageCollection([tl_ccdc1, tl_ccdc2, tl_ccdc3, tl_ccdc4, tl
 
 function nearestSegment(ccdc, t) {
   t = ee.Number(t);
-  var tS = ccdc.select('tStart');
-  var tE = ccdc.select('tEnd');
+  var rawTs = ccdc.select('tStart');
+  var hasSeg = rawTs.arrayLength(0).gt(0);
+  var tS = rawTs.updateMask(hasSeg);
+  var tE = ccdc.select('tEnd').updateMask(hasSeg);
   var dist = tS.subtract(t).max(tE.multiply(-1).add(t)).max(0); // 0 if inside a segment
   return {
     idx: dist.multiply(-1).arrayArgmax().arrayGet([0]),
@@ -81,9 +83,10 @@ function nearestSegment(ccdc, t) {
 
 function fillIsolated(img, minNeighbors) {
   minNeighbors = minNeighbors !== undefined ? minNeighbors : 5;
+  var kernel = ee.Kernel.square({ radius: 1, units: 'pixels', normalize: false });
   var n = img.select(0).mask().reduceNeighborhood({
-    reducer: ee.Reducer.sum(),
-    kernel: ee.Kernel.square(1)
+    reducer: ee.Reducer.sum().unweighted(),
+    kernel: kernel
   });
   var med = img.focalMedian(1, 'square', 'pixels');
   return img.unmask(med.updateMask(n.gte(minNeighbors)));
@@ -99,7 +102,7 @@ function getSyntheticStackWithTol(ccdcOutput, targetDateFractional, bands, addIn
   var seg = nearestSegment(ccdcOutput, t);
 
   // Clamp only the linear trend term; harmonics keep the target date's season
-  var tc = ee.Image(t).max(seg.tS.arrayGet(seg.idx)).min(seg.tE.arrayGet(seg.idx));
+  var tc = ee.Image.constant(t).max(seg.tS.arrayGet(seg.idx)).min(seg.tE.arrayGet(seg.idx));
   var omega = 2.0 * Math.PI;
   var terms = ee.Image.cat([
     ee.Image.constant(1),
@@ -112,21 +115,23 @@ function getSyntheticStackWithTol(ccdcOutput, targetDateFractional, bands, addIn
     ee.Image.constant(t.multiply(omega * 3).sin())
   ]).toArray();
 
+  var segMask = seg.idx.mask();
   var syntheticBands = bands.map(function(band) {
-    var coefs = ccdcOutput.select(band + '_coefs')
+    var coefs = ccdcOutput.select('(?i)^' + band + '_coefs$')
+      .updateMask(segMask)
       .arraySlice(0, seg.idx, seg.idx.add(1))
       .arrayProject([1]);
     
     return coefs.multiply(terms).arrayReduce(ee.Reducer.sum(), [0])
-      .arrayGet([0]).divide(coefScale).rename(band);
+      .arrayGet([0]).divide(coefScale).rename(band.toLowerCase());
   });
 
   var stack = ee.Image.cat(syntheticBands);
 
-  // Plausibility bounds: within tolerance and valid reflectance
+  // Plausibility bounds: within tolerance and valid physical reflectance [-0.05, 1.0]
   var valid = seg.gap.lte(tolYears)
     .and(stack.reduce(ee.Reducer.min()).gt(-0.05))
-    .and(stack.reduce(ee.Reducer.max()).lt(1.5));
+    .and(stack.reduce(ee.Reducer.max()).lt(1.0));
   stack = fillIsolated(stack.updateMask(valid), 5);
 
   if (addIndices) {

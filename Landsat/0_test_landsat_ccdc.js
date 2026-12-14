@@ -12,13 +12,13 @@ var testRoi = testPoint.buffer(5000);
 var landsat_ts = landsat_ccdc.getLandsatTimeSeries(testRoi, '2020-12-01', '2025-12-31');
 var ccdcTest = landsat_ccdc.runLandsatCCDC(landsat_ts);
 
-// Generate synthetic stacks for 2019 and 2024 (Fraction 0.5 = July)
-var synth2019 = landsat_ccdc.getSyntheticLandsatStack(ccdcTest, 2020.5);
+// Generate synthetic stacks for 2021 and 2024 (Fraction 0.5 = July)
+var synth2021 = landsat_ccdc.getSyntheticLandsatStack(ccdcTest, 2021.5);
 var synth2024 = landsat_ccdc.getSyntheticLandsatStack(ccdcTest, 2024.5);
 
-// Extract original surface reflectance and predicted NIR trajectory
-var nirObs = landsat_ts.select('NIR').map(function(img) {
-  return img.select('NIR').divide(10000)
+// Extract original surface reflectance (lowercase 'nir' schema)
+var nirObs = landsat_ts.select('nir').map(function(img) {
+  return img.select('nir').divide(10000)
     .copyProperties(img, ['system:time_start']);
 });
 // Plot time-series trajectory at test point
@@ -32,9 +32,9 @@ var chart = ui.Chart.image.series(nirObs, testPoint, ee.Reducer.mean(), 30)
   });
 print(chart);
 // Add to Map in True-Color (RGB)
-var rgbVis = {bands: ['RED', 'GREEN', 'BLUE'], min: 0.02, max: 0.20};
+var rgbVis = {bands: ['red', 'green', 'blue'], min: 0.02, max: 0.20};
 
-Map.addLayer(synth2019, rgbVis, 'Synthetic RGB 2019.5');
+Map.addLayer(synth2021, rgbVis, 'Synthetic RGB 2021.5');
 Map.addLayer(synth2024, rgbVis, 'Synthetic RGB 2024.5');
 
 // Generate the 2020-2025 Landsat 8 & 9 time series (scaled to 0-10000)
