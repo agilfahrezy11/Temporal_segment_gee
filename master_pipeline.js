@@ -92,10 +92,11 @@ var CLASS_SCHEMA = cfg.CLASS_SCHEMA;
 var SMOOTHNESS   = cfg.SMOOTHNESS;
 
 // Optional: Pre-computed CCDC asset(s) or null to compute / load via cfg
-var CCDC_ASSET = null; 
+var CCDC_ASSET      = null;
+var CCDC_COEF_SCALE = cfg.CCDC_COEF_SCALE.own; // 10000 for custom CCDC runs; 1 for GOOGLE/GLOBAL_CCDC/V1
 
 // Spectral indices to compute
-var BASE_INDICES = ['BLFEI', 'DBSI', 'GBNDVI', 'MBI', 'sMNDWI', 'MSAVI', 'NDMI', 'NDVI'];
+var BASE_INDICES = ['BLFEI', 'DBSI', 'GBNDVI', 'MBI', 'MNDWI', 'MSAVI', 'NDMI', 'NDVI'];
 var DELTA_INDICES = ['BLFEI', 'DBSI', 'MBI', 'MNDWI', 'MSAVI', 'NDMI'];
 
 // Optional: Optimized feature subset from RFECV (set null to use all candidate features)
@@ -149,27 +150,23 @@ function buildEpochFeatureStack(year) {
     var dryDate = year + cfg.T.dry;
     var harmDate = year + cfg.T.harm;
 
-    var coefCase = (SENSOR === 'Landsat') ? 'upper' : 'lower';
-    var outCase  = (SENSOR === 'Landsat') ? 'upper' : 'lower';
+    var harmOutCase = (SENSOR === 'Landsat') ? 'upper' : 'lower';
 
     wetOptical = ccdcCore.getSyntheticStack(ccdcData, wetDate, {
-      coefScale: 10000,
-      coefCase: coefCase,
-      outputCase: outCase,
-      tolYears: cfg.TOL_YEARS
+      coefScale: CCDC_COEF_SCALE,
+      tolYears:  cfg.TOL_YEARS
     });
 
     dryOptical = ccdcCore.getSyntheticStack(ccdcData, dryDate, {
-      coefScale: 10000,
-      coefCase: coefCase,
-      outputCase: outCase,
-      tolYears: cfg.TOL_YEARS
+      coefScale: CCDC_COEF_SCALE,
+      tolYears:  cfg.TOL_YEARS
     });
 
-    harmImgs = ccdcCore.getHarmonics(ccdcData, harmDate, ['nir', 'red', 'swir1'], {
-      coefCase: coefCase,
-      outputCase: outCase,
-      tolYears: cfg.TOL_YEARS
+    harmImgs = ccdcCore.getHarmonics(ccdcData, harmDate, {
+      bands:      ['nir', 'red', 'swir1'],
+      coefScale:  CCDC_COEF_SCALE,
+      outputCase: harmOutCase,
+      tolYears:   cfg.TOL_YEARS
     });
   } else {
     // Direct Cloud-Masked Seasonal Composite
